@@ -40,27 +40,39 @@ async fn test_postgres() {
         "host=localhost port={} user={} password={} dbname={}",
         host_port, user, password, db
     );
-    // let (client, connection) = tokio_postgres::connect(&connection_string, NoTls)
-    //     .await
-    //     .unwrap();
 
-    let (client, connection) = match tokio_postgres::connect(&connection_string, NoTls).await {
-        Ok((client, connection)) => (client, connection),
-        Err(e) => {
-            eprintln!("Initial connection failed: {}", e);
-            // Wait a bit and try again
-            sleep(Duration::from_secs(1)).await;
-            tokio_postgres::connect(&connection_string, NoTls)
-                .await
-                .expect("Failed to connect to PostgreSQL after retry")
-        }
-    };
+    // --- Modified Connection Logic ---
+    let mut client: Option<Client> = None;
+    let mut attempts = 0;
+    let max_connection_attempts = 10;
+    let mut current_delay = Duration::from_millis(100); // Start with a small delay
 
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("connection error: {}", e);
+    while client.is_none() && attempts < max_connection_attempts {
+        match tokio_postgres::connect(&connection_string, NoTls).await {
+            Ok((c, connection)) => {
+                client = Some(c);
+                tokio::spawn(async move {
+                    if let Err(e) = connection.await {
+                        eprintln!("connection error: {}", e);
+                    }
+                });
+                println!(
+                    "Successfully connected to PostgreSQL after {} attempts.",
+                    attempts + 1
+                );
+            }
+            Err(e) => {
+                eprintln!("Connection attempt {} failed: {}", attempts + 1, e);
+                sleep(current_delay).await;
+                attempts += 1;
+                // Exponential backoff or just increase linearly
+                current_delay += Duration::from_millis(200);
+            }
         }
-    });
+    }
+
+    let client = client.expect("Failed to connect to PostgreSQL after multiple retries");
+    // --- End Modified Connection Logic ---
 
     test_db_connection(client).await;
 }
@@ -95,16 +107,19 @@ async fn test_db_connection(client: Client) {
 async fn wait_for_port(port: u16) {
     let mut attempts = 0;
     let max_attempts = 10;
+    let mut current_delay = Duration::from_millis(50); // Small initial delay
 
     while attempts < max_attempts {
         if TcpStream::connect(format!("localhost:{}", port))
             .await
             .is_ok()
         {
+            println!("Port {} is open after {} attempts.", port, attempts + 1);
             return;
         }
-        sleep(Duration::from_millis(500)).await;
+        sleep(current_delay).await;
         attempts += 1;
+        current_delay += Duration::from_millis(50); // Increase delay
     }
     panic!(
         "Port {} didn't become available after {} attempts",
